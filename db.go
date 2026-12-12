@@ -117,6 +117,10 @@ type DB struct {
 	// inject filesystem errors such as ENOSPC.
 	openLTXFile func(name string, flag int, perm os.FileMode) (ltxStagingFile, error)
 
+	// walIndexMaxFrameFunc overrides walIndexMaxFrame in tests to inject
+	// transient WAL boundary contention during sync.
+	walIndexMaxFrameFunc func(ctx context.Context, salt1, salt2 uint32) (int, error)
+
 	ctx    context.Context
 	cancel func()
 	wg     sync.WaitGroup
@@ -1192,9 +1196,11 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	}
 	defer db.execSem.Release(1)
 
-	// Perform a final db sync, if initialized.
+	// Perform a final db sync, if initialized. Skip checkpointing during
+	// shutdown (we are about to release the read lock and close the DB) and
+	// retry transient SQLite/WAL contention within ShutdownSyncTimeout.
 	if db.db != nil {
-		if _, e := db.syncLocked(ctx, 0); e != nil {
+		if e := db.syncDBForShutdownWithRetry(ctx); e != nil {
 			err = e
 		}
 	}
@@ -1247,6 +1253,132 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.deleteMetrics()
 
 	return err
+}
+
+// isShutdownSyncRetryable reports whether err is a transient SQLite/WAL
+// contention error that should be retried during shutdown final DB sync.
+func isShutdownSyncRetryable(err error) bool {
+	return isSQLiteBusyError(err) || errors.Is(err, errWALGenerationChanged)
+}
+
+// syncDBForShutdownWithRetry flushes pending WAL frames during DB.Close without
+// running checkpoints, retrying transient SQLite/WAL contention up to
+// ShutdownSyncTimeout. Non-transient errors are returned immediately.
+func (db *DB) syncDBForShutdownWithRetry(ctx context.Context) error {
+	timeout := db.ShutdownSyncTimeout
+	if timeout == 0 {
+		_, err := db.syncLocked(ctx, 0, false)
+		return err
+	}
+
+	interval := db.ShutdownSyncInterval
+	if interval == 0 {
+		interval = DefaultShutdownSyncInterval
+	}
+	retryInterval := min(interval, 50*time.Millisecond)
+
+	deadlineCtx, deadlineCancel := context.WithTimeout(ctx, timeout)
+	defer deadlineCancel()
+
+	syncCtx := deadlineCtx
+	if db.Done != nil {
+		var syncCancel context.CancelFunc
+		syncCtx, syncCancel = context.WithCancel(deadlineCtx)
+		defer syncCancel()
+		go func() {
+			select {
+			case <-db.Done:
+				syncCancel()
+			case <-syncCtx.Done():
+			}
+		}()
+	}
+
+	var lastErr error
+	attempt := 0
+	startTime := time.Now()
+
+	for {
+		if db.Done != nil {
+			select {
+			case <-db.Done:
+				db.Logger.Warn("shutdown db sync skipped, interrupted by signal",
+					"attempts", attempt,
+					"duration", time.Since(startTime))
+				return fmt.Errorf("shutdown db sync after %d attempts: %w", attempt, ErrShutdownInterrupted)
+			default:
+			}
+		}
+
+		attempt++
+
+		if _, err := db.syncLocked(syncCtx, 0, false); err == nil {
+			if attempt > 1 {
+				db.Logger.Info("shutdown db sync succeeded after retry",
+					"attempts", attempt,
+					"duration", time.Since(startTime))
+			}
+			return nil
+		} else {
+			lastErr = err
+		}
+
+		if db.Done != nil {
+			select {
+			case <-db.Done:
+				db.Logger.Warn("shutdown db sync interrupted by signal",
+					"attempts", attempt,
+					"duration", time.Since(startTime),
+					"error", lastErr)
+				return fmt.Errorf("shutdown db sync after %d attempts: %w", attempt, ErrShutdownInterrupted)
+			default:
+			}
+		}
+
+		if !isShutdownSyncRetryable(lastErr) {
+			return lastErr
+		}
+
+		select {
+		case <-deadlineCtx.Done():
+			db.Logger.Error("shutdown db sync failed after timeout",
+				"attempts", attempt,
+				"duration", time.Since(startTime),
+				"error", lastErr)
+			return fmt.Errorf("shutdown db sync timeout after %d attempts: %w", attempt, lastErr)
+		case <-db.Done:
+			db.Logger.Warn("shutdown db sync interrupted by signal",
+				"attempts", attempt,
+				"duration", time.Since(startTime),
+				"error", lastErr)
+			return fmt.Errorf("shutdown db sync after %d attempts: %w", attempt, ErrShutdownInterrupted)
+		default:
+		}
+
+		db.Logger.Debug("shutdown db sync busy, retrying",
+			"attempts", attempt,
+			"error", lastErr,
+			"retry_in", retryInterval)
+
+		timer := time.NewTimer(retryInterval)
+		select {
+		case <-deadlineCtx.Done():
+			timer.Stop()
+			db.Logger.Error("shutdown db sync failed after timeout",
+				"attempts", attempt,
+				"duration", time.Since(startTime),
+				"error", lastErr)
+			return fmt.Errorf("shutdown db sync timeout after %d attempts: %w", attempt, lastErr)
+		case <-db.Done:
+			timer.Stop()
+			db.Logger.Warn("shutdown db sync interrupted by signal",
+				"attempts", attempt,
+				"duration", time.Since(startTime),
+				"error", lastErr)
+			return fmt.Errorf("shutdown db sync after %d attempts: %w", attempt, ErrShutdownInterrupted)
+		case <-timer.C:
+		}
+	}
 }
 
 // syncReplicaWithRetry attempts to sync the replica with retry logic for shutdown.
@@ -1614,7 +1746,7 @@ func (db *DB) syncOnce(ctx context.Context, maxSyncWALBytes int64) (syncResult, 
 			return syncResult{}, err
 		}
 		defer db.execSem.Release(1)
-		return db.syncLocked(ctx, maxSyncWALBytes)
+		return db.syncLocked(ctx, maxSyncWALBytes, true)
 	}()
 	if err == nil && !result.limited {
 		db.maybeUpdateLocalLTXMetrics(result.synced)
@@ -1643,7 +1775,7 @@ func addDurationToCounter(counter prometheus.Counter, d time.Duration) {
 	}
 }
 
-func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64) (result syncResult, err error) {
+func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64, checkpoint bool) (result syncResult, err error) {
 	db.beginSyncDiag(diagOpSync)
 	defer func() { db.finishSyncDiag(err) }()
 
@@ -1704,7 +1836,7 @@ func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64) (result syn
 	// emergency truncate threshold must be honored even mid catch-up:
 	// sustained writes could otherwise keep every chunk limited and defer the
 	// truncate checkpoint indefinitely, growing the WAL without bound.
-	if !result.limited || result.syncedToWALEnd || db.exceedsTruncateThreshold(result.origWALSize) {
+	if checkpoint && (!result.limited || result.syncedToWALEnd || db.exceedsTruncateThreshold(result.origWALSize)) {
 		db.setSyncDiagPhase(diagPhaseCheckpointIfNeeded, func(s *diagState) {
 			s.txID = exec.pos.TXID
 			s.lastSyncedWALOffset = exec.state.lastSyncedWALOffset
@@ -2237,6 +2369,8 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor, proof 
 	return info, nil
 }
 
+var errWALGenerationChanged = errors.New("WAL generation changed while reading committed boundary")
+
 func (db *DB) walIndexMaxFrame(ctx context.Context, salt1, salt2 uint32) (int, error) {
 	const maxAttempts = 10
 	var err error
@@ -2265,7 +2399,7 @@ func (db *DB) walIndexMaxFrame(ctx context.Context, salt1, salt2 uint32) (int, e
 		if err != nil {
 			return 0, fmt.Errorf("verify WAL generation: %w", err)
 		} else if binary.BigEndian.Uint32(hdr[16:]) != salt1 || binary.BigEndian.Uint32(hdr[20:]) != salt2 {
-			return 0, fmt.Errorf("WAL generation changed while reading committed boundary")
+			return 0, errWALGenerationChanged
 		}
 		return n, nil
 	}
@@ -2529,7 +2663,11 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	}
 
 	// Never read past the last frame committed to the wal-index.
-	n, err := db.walIndexMaxFrame(ctx, rd.salt1, rd.salt2)
+	walIndexMaxFrame := db.walIndexMaxFrame
+	if db.walIndexMaxFrameFunc != nil {
+		walIndexMaxFrame = db.walIndexMaxFrameFunc
+	}
+	n, err := walIndexMaxFrame(ctx, rd.salt1, rd.salt2)
 	if err != nil {
 		return result, fmt.Errorf("read committed wal boundary: %w", err)
 	}

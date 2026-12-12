@@ -7619,3 +7619,250 @@ func TestDB_SnapshotReaderSpillCleanupError(t *testing.T) {
 		t.Fatalf("reader close hid spill cleanup error: %v", err)
 	}
 }
+
+func TestDB_CloseSkipsCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "db")
+	client := &testReplicaClient{dir: t.TempDir()}
+
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB);`); err != nil {
+		t.Fatal(err)
+	}
+
+	db := NewDB(dbPath)
+	db.MonitorInterval = 0
+	db.CheckpointInterval = 0
+	db.MinCheckpointPageN = 2
+	db.ShutdownSyncTimeout = time.Second
+	db.ShutdownSyncInterval = 10 * time.Millisecond
+	db.Replica = NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write enough pages to exceed MinCheckpointPageN without running another
+	// steady-state Sync before Close.
+	for range 10 {
+		if _, err := sqldb.Exec(`INSERT INTO t (data) VALUES (randomblob(4096));`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var beforeSeq int
+	if err := sqldb.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM _litestream_seq`).Scan(&beforeSeq); err != nil {
+		t.Fatal(err)
+	}
+
+	// Close must flush pending WAL frames to the replica without triggering a
+	// checkpoint during shutdown.
+	if err := db.Close(ctx); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Verify no checkpoint was attempted during Close (checkpointWithExecutor
+	// always bumps _litestream_seq).
+	var afterSeq int
+	if err := sqldb.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM _litestream_seq`).Scan(&afterSeq); err != nil {
+		t.Fatal(err)
+	}
+	if afterSeq != beforeSeq {
+		t.Fatalf("Close triggered checkpoint: _litestream_seq changed %d -> %d", beforeSeq, afterSeq)
+	}
+
+	// Verify all rows were flushed to the replica during Close.
+	restoredPath := filepath.Join(t.TempDir(), "restored.db")
+	opt := NewRestoreOptions()
+	opt.OutputPath = restoredPath
+	r := NewReplicaWithClient(nil, client)
+	if err := r.Restore(ctx, opt); err != nil {
+		t.Fatalf("Restore failed: %v", err)
+	}
+	restoredDB, err := sql.Open("sqlite", restoredPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoredDB.Close()
+
+	var count int
+	if err := restoredDB.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 10 {
+		t.Fatalf("restored rows=%d, want 10", count)
+	}
+}
+
+func TestDB_CloseRetriesTransientSyncContention(t *testing.T) {
+	setupDB := func(t *testing.T, timeout, interval time.Duration) (*DB, *sql.DB, *testReplicaClient) {
+		t.Helper()
+		ctx := t.Context()
+		dbPath := filepath.Join(t.TempDir(), "db")
+		client := &testReplicaClient{dir: t.TempDir()}
+
+		sqldb, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sqldb.Close() })
+
+		if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE t (id INTEGER PRIMARY KEY);`); err != nil {
+			t.Fatal(err)
+		}
+
+		db := NewDB(dbPath)
+		db.MonitorInterval = 0
+		db.CheckpointInterval = 0
+		db.ShutdownSyncTimeout = timeout
+		db.ShutdownSyncInterval = interval
+		db.Replica = NewReplicaWithClient(db, client)
+		db.Replica.MonitorEnabled = false
+		if err := db.Open(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqldb.Exec(`INSERT INTO t (id) VALUES (1), (2), (3);`); err != nil {
+			t.Fatal(err)
+		}
+		return db, sqldb, client
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "SQLITE_BUSY", err: errors.New("SQLITE_BUSY: committed WAL boundary unavailable")},
+		{name: "WALGenerationChanged", err: errWALGenerationChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, _, client := setupDB(t, 2*time.Second, 10*time.Millisecond)
+
+			var attempts atomic.Int32
+			db.walIndexMaxFrameFunc = func(ctx context.Context, salt1, salt2 uint32) (int, error) {
+				if attempts.Add(1) <= 2 {
+					return 0, tc.err
+				}
+				return db.walIndexMaxFrame(ctx, salt1, salt2)
+			}
+
+			if err := db.Close(ctx); err != nil {
+				t.Fatalf("Close failed after transient error: %v", err)
+			}
+			if got := attempts.Load(); got != 3 {
+				t.Fatalf("attempts=%d, want 3", got)
+			}
+
+			restoredPath := filepath.Join(t.TempDir(), "restored.db")
+			opt := NewRestoreOptions()
+			opt.OutputPath = restoredPath
+			r := NewReplicaWithClient(nil, client)
+			if err := r.Restore(ctx, opt); err != nil {
+				t.Fatalf("Restore failed: %v", err)
+			}
+			restoredDB, err := sql.Open("sqlite", restoredPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restoredDB.Close()
+
+			var count int
+			if err := restoredDB.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			if count != 3 {
+				t.Fatalf("restored rows=%d, want 3", count)
+			}
+		})
+	}
+
+	t.Run("NonTransientErrorFailsFast", func(t *testing.T) {
+		ctx := t.Context()
+		db, _, _ := setupDB(t, 2*time.Second, 10*time.Millisecond)
+
+		var attempts atomic.Int32
+		sentinel := errors.New("disk I/O error")
+		db.walIndexMaxFrameFunc = func(_ context.Context, _, _ uint32) (int, error) {
+			attempts.Add(1)
+			return 0, sentinel
+		}
+
+		err := db.Close(ctx)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("Close error=%v, want %v", err, sentinel)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts=%d, want 1 (non-transient error must not retry)", got)
+		}
+	})
+
+	t.Run("Timeout", func(t *testing.T) {
+		ctx := t.Context()
+		db, _, _ := setupDB(t, 80*time.Millisecond, 10*time.Millisecond)
+
+		var attempts atomic.Int32
+		db.walIndexMaxFrameFunc = func(_ context.Context, _, _ uint32) (int, error) {
+			attempts.Add(1)
+			return 0, errors.New("SQLITE_BUSY: committed WAL boundary unavailable")
+		}
+
+		err := db.Close(ctx)
+		if err == nil || !strings.Contains(err.Error(), "shutdown db sync timeout") {
+			t.Fatalf("Close error=%v, want shutdown db sync timeout", err)
+		}
+		if got := attempts.Load(); got < 2 {
+			t.Fatalf("attempts=%d, want >= 2", got)
+		}
+	})
+
+	t.Run("InterruptedByDone", func(t *testing.T) {
+		ctx := t.Context()
+		db, _, _ := setupDB(t, 2*time.Second, 20*time.Millisecond)
+
+		done := make(chan struct{})
+		db.Done = done
+
+		var attempts atomic.Int32
+		db.walIndexMaxFrameFunc = func(_ context.Context, _, _ uint32) (int, error) {
+			if attempts.Add(1) == 1 {
+				close(done)
+			}
+			return 0, errors.New("SQLITE_BUSY: committed WAL boundary unavailable")
+		}
+
+		err := db.Close(ctx)
+		if !errors.Is(err, ErrShutdownInterrupted) {
+			t.Fatalf("Close error=%v, want ErrShutdownInterrupted", err)
+		}
+	})
+
+	t.Run("ZeroTimeoutNoRetry", func(t *testing.T) {
+		ctx := t.Context()
+		db, _, _ := setupDB(t, 0, 10*time.Millisecond)
+
+		var attempts atomic.Int32
+		db.walIndexMaxFrameFunc = func(_ context.Context, _, _ uint32) (int, error) {
+			attempts.Add(1)
+			return 0, errors.New("SQLITE_BUSY: committed WAL boundary unavailable")
+		}
+
+		err := db.Close(ctx)
+		if err == nil || !isSQLiteBusyError(err) {
+			t.Fatalf("Close error=%v, want SQLITE_BUSY", err)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts=%d, want 1", got)
+		}
+	})
+}
